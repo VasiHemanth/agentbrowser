@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { proxyEnv } from './proxy-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_PROXY_PATH = path.resolve(__dirname, '..', 'mcp-proxy.mjs');
@@ -77,11 +78,9 @@ function writeMcpConfig() {
   const configPath = path.join(os.tmpdir(), `agentchat-mcp-${randomUUID()}.json`);
   const server = {
     command: 'node',
-    args: [MCP_PROXY_PATH]
+    args: [MCP_PROXY_PATH],
+    env: proxyEnv('Claude Code', process.env.AGENTCHAT_PORT)
   };
-  if (process.env.AGENTCHAT_PORT) {
-    server.env = { AGENTCHAT_PORT: process.env.AGENTCHAT_PORT };
-  }
   writeFileSync(configPath, JSON.stringify({
     mcpServers: { [MCP_SERVER_NAME]: server }
   }));

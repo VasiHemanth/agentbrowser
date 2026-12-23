@@ -21,6 +21,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { proxyEnv } from './proxy-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_PROXY_PATH = path.resolve(__dirname, '..', 'mcp-proxy.mjs');
@@ -230,7 +231,9 @@ export const HARNESSES = {
       args.push('--json', '--dangerously-bypass-approvals-and-sandbox');
       args.push('-c', 'mcp_servers.browser.command="node"');
       args.push('-c', `mcp_servers.browser.args=[${JSON.stringify(MCP_PROXY_PATH)}]`);
-      if (state.port) args.push('-c', `mcp_servers.browser.env.AGENTCHAT_PORT="${state.port}"`);
+      for (const [key, value] of Object.entries(state.proxyEnv)) {
+        args.push('-c', `mcp_servers.browser.env.${key}=${JSON.stringify(value)}`);
+      }
       args.push(prompt);
       return args;
     },
@@ -301,7 +304,7 @@ export const HARNESSES = {
     setup(state) {
       state.tempDir = mkdtempSync(path.join(os.tmpdir(), 'agentchat-opencode-'));
       const server = { type: 'local', command: ['node', MCP_PROXY_PATH], enabled: true };
-      if (state.port) server.environment = { AGENTCHAT_PORT: state.port };
+      server.environment = state.proxyEnv;
       writeFileSync(
         path.join(state.tempDir, 'opencode.json'),
         JSON.stringify({ mcp: { browser: server } }, null, 2) + '\n'
@@ -373,7 +376,7 @@ export const HARNESSES = {
     setup(state) {
       state.copilotSession = randomUUID();
       const server = { type: 'local', command: 'node', args: [MCP_PROXY_PATH], tools: ['*'] };
-      if (state.port) server.env = { AGENTCHAT_PORT: state.port };
+      server.env = state.proxyEnv;
       state.mcpFile = path.join(os.tmpdir(), `agentchat-copilot-mcp-${randomUUID()}.json`);
       writeFileSync(state.mcpFile, JSON.stringify({ mcpServers: { browser: server } }, null, 2) + '\n');
       state.tempFiles.push(state.mcpFile);
@@ -408,9 +411,8 @@ export const HARNESSES = {
         'command = "node"\n' +
         `args = [${JSON.stringify(MCP_PROXY_PATH)}]\n` +
         'enabled = true\n';
-      if (state.port) {
-        toml += '\n[mcp_servers.browser.env]\n' + `AGENTCHAT_PORT = "${state.port}"\n`;
-      }
+      toml += '\n[mcp_servers.browser.env]\n';
+      for (const [key, value] of Object.entries(state.proxyEnv)) toml += `${key} = ${JSON.stringify(value)}\n`;
       writeFileSync(path.join(dir, 'config.toml'), toml);
     },
     buildArgs(prompt, state) {
@@ -503,7 +505,7 @@ export const HARNESSES = {
       const dir = path.join(state.tempDir, '.gemini');
       mkdirSync(dir, { recursive: true });
       const server = { command: 'node', args: [MCP_PROXY_PATH] };
-      if (state.port) server.env = { AGENTCHAT_PORT: state.port };
+      server.env = state.proxyEnv;
       writeFileSync(
         path.join(dir, 'settings.json'),
         JSON.stringify({ mcpServers: { browser: server } }, null, 2) + '\n'
@@ -583,6 +585,7 @@ export function createGenericCliSession(name, ctx) {
 
   const state = {
     port: process.env.AGENTCHAT_PORT || null,
+    proxyEnv: proxyEnv(name, process.env.AGENTCHAT_PORT),
     sessionId: null,
     turnCount: 0,
     tempDir: null,
@@ -698,6 +701,8 @@ export function createGenericCliSession(name, ctx) {
         try {
           proc = spawn(binPath, args, {
             cwd: preset.runInTempDir ? state.tempDir : undefined,
+            // agy's MCP entry is global, so the tag can only reach it this way.
+            env: { ...process.env, ...state.proxyEnv },
             stdio: ['ignore', 'pipe', 'pipe']
           });
         } catch (err) {

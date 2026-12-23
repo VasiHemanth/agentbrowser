@@ -15,7 +15,7 @@ import WebSocket from 'ws';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { TOOLS, TOOL_NAMES } from './tools.mjs';
+import { TOOLS, TOOL_NAMES, splitImages } from './tools.mjs';
 
 const HUB_PORT = process.env.AGENTCHAT_PORT || '9010';
 const HUB_URL = `ws://127.0.0.1:${HUB_PORT}`;
@@ -33,6 +33,16 @@ function failAllPending(message) {
   }
 }
 
+// Who is calling. The hub sets AGENTCHAT_CLIENT="panel:<adapter>" on CLIs it
+// starts for side panel chats. Anyone else is named after the MCP client, or
+// AGENTBROWSER_NAME, and that name labels their tab group.
+function identity() {
+  const tag = process.env.AGENTCHAT_CLIENT || '';
+  if (tag.startsWith('panel:')) return { name: tag.slice(6) || 'Chat', origin: 'panel' };
+  const info = server.getClientVersion();
+  return { name: process.env.AGENTBROWSER_NAME || (info && info.name) || 'mcp-proxy', origin: 'external' };
+}
+
 function ensureConnected() {
   if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve();
   if (connectPromise) return connectPromise;
@@ -41,7 +51,7 @@ function ensureConnected() {
     const socket = new WebSocket(HUB_URL);
 
     socket.on('open', () => {
-      socket.send(JSON.stringify({ type: 'hello', role: 'harness', name: 'mcp-proxy' }));
+      socket.send(JSON.stringify({ type: 'hello', role: 'harness', ...identity() }));
       ws = socket;
       connectPromise = null;
       settled = true;
@@ -106,7 +116,7 @@ async function callBrowserTool(tool, args) {
 }
 
 const server = new Server(
-  { name: 'agentchat-browser', version: '1.0.0' },
+  { name: 'agentchat-browser', version: '1.1.0' },
   { capabilities: { tools: {} } }
 );
 
@@ -126,16 +136,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
   try {
     const result = await callBrowserTool(name, args);
-    if (name === 'screenshot') {
-      return {
-        content: [{
-          type: 'image',
-          data: result.base64,
-          mimeType: result.mimeType || 'image/png'
-        }]
-      };
-    }
-    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    const { value, images } = splitImages(name, result);
+    const content = images.map((i) => ({ type: 'image', data: i.base64, mimeType: i.mimeType }));
+    if (value !== undefined) content.unshift({ type: 'text', text: JSON.stringify(value) });
+    return { content };
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     return { content: [{ type: 'text', text: message }], isError: true };

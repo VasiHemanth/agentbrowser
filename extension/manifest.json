@@ -3,7 +3,14 @@
   "name": "AgentBrowser",
   "version": "1.0.0",
   "description": "Side-panel chat backed by a local agent hub. Executes browser tools via chrome.debugger (trusted CDP input).",
-  "permissions": ["debugger", "tabs", "storage", "offscreen", "sidePanel"],
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "offscreen",
+    "sidePanel"
+  ],
   "background": {
     "service_worker": "sw.js",
     "type": "module"
@@ -25,5 +32,8 @@
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
-  }
+  },
+  "host_permissions": [
+    "<all_urls>"
+  ]
 }

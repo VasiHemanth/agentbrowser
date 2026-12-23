@@ -77,17 +77,19 @@ Every client sends a hello first:
 - `{type:"hello", role:"extension", version:"1.0.0"}` — exactly one extension
   at a time; a second extension hello displaces the first (hub closes the old
   socket, fails its pending tool calls with error "displaced").
-- `{type:"hello", role:"harness", name:"<free text>"}` — any number.
+- `{type:"hello", role:"harness", name:"<free text>", origin:"panel"|"external"}` —
+  any number. `name` labels the tab group. `origin` defaults to external; the
+  hub sets it to panel, through AGENTCHAT_CLIENT, on CLIs it starts itself.
 
 Tool calls (hub -> extension, and harness -> hub which forwards to extension):
 
-- request: `{type:"tool_call", id:"<uuid>", tool:"<name>", args:{...}}`
+- request: `{type:"tool_call", id:"<uuid>", tool:"<name>", args:{...}}`, plus
+  `client:{kind:"panel"|"external", name}` on the hub -> extension leg
 - response: `{type:"tool_result", id, ok:true, result:{...}}`
   or `{type:"tool_result", id, ok:false, error:"<message>"}`
 
-The hub owns id correlation for its own calls; for harness calls it forwards
-the harness's id unchanged and routes the result back to the harness socket
-that sent it. If no extension is connected, the hub answers immediately with
+The hub gives every call its own id towards the extension and restores the
+harness's id on the reply, so two harnesses may reuse the same id. If no extension is connected, the hub answers immediately with
 `ok:false, error:"no extension connected"`. Tool call timeout at the hub:
 60s (screenshot/navigate can be slow), then `ok:false, error:"timeout"`.
 
@@ -517,23 +519,21 @@ cache the last capabilities message and replay it on connect.
 Names, args, results. These exact names appear in tools.mjs, in the SW
 executor, in the SDK adapter's MCP server, and in mcp-proxy.mjs.
 
-| tool | args | result |
-|---|---|---|
-| `tabs_list` | `{}` | `{tabs:[{tabId,url,title,active}]}` |
-| `tab_new` | `{url?}` | `{tabId}` |
-| `tab_close` | `{tabId}` | `{closed:true}` |
-| `navigate` | `{url, tabId?}` | `{url, title}` after load event (20s cap, then return current state) |
-| `read_page` | `{tabId?, maxChars?}` | `{url, title, text}` — `document.body.innerText`, default cap 60000 chars |
-| `screenshot` | `{tabId?}` | `{base64, mimeType:"image/png"}` |
-| `click` | `{x, y, tabId?}` | `{clicked:true}` — CDP mousePressed+mouseReleased, button left, clickCount 1 |
-| `type_text` | `{text, tabId?}` | `{typed:<charcount>}` — CDP `Input.insertText` into the focused element |
-| `press_key` | `{key, tabId?}` | `{pressed:key}` — e.g. "Enter", "Tab", "Escape", "Backspace", "ArrowDown", "Meta+A", "Meta+C", "Meta+V" |
-| `eval_js` | `{expression, tabId?}` | `{value}` — `Runtime.evaluate` returnByValue+awaitPromise; errors -> ok:false |
+The table is `server/tools.mjs`, with a readable copy in the README. The SDK
+adapter and mcp-proxy both build their tool lists from it.
 
-`tabId` omitted = active tab of the current window. All tools run in the SW;
-CDP tools attach `chrome.debugger` (version "1.3") on demand, keep a set of
-attached tabs, serialize commands per tab, detach on tab close, and survive
-`chrome.debugger.onDetach` (drop from set; next call re-attaches).
+All tools run in the SW, which applies `client` from the tool_call:
+
+- `external`: `tabId` is required and must be in an AgentBrowser tab group.
+  `tabs_list` returns only those tabs.
+- `panel`: any tab; `tabId` omitted = active tab of the current window.
+
+A call with no `client` is treated as external. Tools on one tab run one at a
+time, start to finish; `tab_new`, `tab_close`, `tabs_list`, `handle_dialog` and
+`wait` do not queue. A call still queued after 55s fails without acting.
+
+CDP attaches on demand (version "1.3"), enables Page events and focus emulation,
+and detaches after 30s idle (120s when console or network capture is on).
 
 `press_key` implementation note: dispatch `rawKeyDown` + `keyUp` with correct
 `key`, `code`, `windowsVirtualKeyCode`, and `modifiers` bitmask (Alt=1,

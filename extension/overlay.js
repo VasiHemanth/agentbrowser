@@ -32,6 +32,13 @@ const ACTION_LABELS = {
   press_key: 'typing',
   screenshot: 'capturing screen',
   eval_js: 'running script',
+  get_interactive_elements: 'reading page',
+  find: 'looking for an element',
+  hover: 'hovering',
+  drag: 'dragging',
+  scroll: 'scrolling',
+  form_input: 'filling a field',
+  file_upload: 'adding a file',
 };
 
 const CLICK_ACTIONS = new Set(['click']);

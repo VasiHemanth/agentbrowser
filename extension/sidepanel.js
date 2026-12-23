@@ -578,9 +578,20 @@ export function pickModel(adapters, name, wanted) {
 }
 
 // capabilities only ever carries keyConfigured, never a key.
-export function keyStateFromCapabilities(adapters) {
-  const out = { anthropic: false, openai: false };
-  for (const a of adapters || []) {
+export function keyStateFromCapabilities(adaptersOrCapabilities) {
+  const out = { anthropic: false, openai: false, openrouter: false };
+  if (!adaptersOrCapabilities) return out;
+  if (adaptersOrCapabilities.keys) {
+    return {
+      anthropic: Boolean(adaptersOrCapabilities.keys.anthropic),
+      openai: Boolean(adaptersOrCapabilities.keys.openai),
+      openrouter: Boolean(adaptersOrCapabilities.keys.openrouter)
+    };
+  }
+  const adapters = Array.isArray(adaptersOrCapabilities)
+    ? adaptersOrCapabilities
+    : adaptersOrCapabilities.adapters || [];
+  for (const a of adapters) {
     if (!a || !a.provider || !a.keyConfigured) continue;
     if (Object.prototype.hasOwnProperty.call(out, a.provider)) out[a.provider] = true;
   }
@@ -638,6 +649,13 @@ function init() {
       save: document.getElementById("key-openai-save"),
       clear: document.getElementById("key-openai-clear"),
     },
+    {
+      provider: "openrouter",
+      input: document.getElementById("key-openrouter"),
+      state: document.getElementById("key-openrouter-state"),
+      save: document.getElementById("key-openrouter-save"),
+      clear: document.getElementById("key-openrouter-clear"),
+    },
   ];
 
   const BASE_PLACEHOLDER = inputEl.placeholder;
@@ -666,7 +684,7 @@ function init() {
   let commands = []; // capabilities: [{name,args,summary,scope}] from the hub
   let prefAdapter = null; // remembered choices from chrome.storage.local
   let prefModel = null;
-  let keyState = { anthropic: false, openai: false };
+  let keyState = { anthropic: false, openai: false, openrouter: false };
 
   let currentTab = null; // {tabId,url,title} or null
   let currentTabOff = false; // user clicked X on the current-tab chip

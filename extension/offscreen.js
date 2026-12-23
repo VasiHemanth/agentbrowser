@@ -3,8 +3,9 @@
 // forever and reports every status change to the service worker.
 
 const RECONNECT_MS = 3000;
+const DEFAULT_HUB_URL = 'ws://127.0.0.1:9010';
 
-let hubUrl = null;
+let hubUrl = DEFAULT_HUB_URL;
 let ws = null;
 let reconnectTimer = null;
 let helloSent = false;
@@ -109,3 +110,6 @@ function report(connected) {
 function post(message) {
   chrome.runtime.sendMessage(message).catch(() => {});
 }
+
+// Auto-connect on startup
+open();

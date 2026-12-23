@@ -2,7 +2,7 @@
 // harnesses (mcp-proxy), and in-process adapter sessions. See PROTOCOL.md.
 
 import {
-  readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, chmodSync
+  readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, chmodSync, statSync
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +18,8 @@ import {
   needsLaneSessions,
   PARALLEL_MAX_LANES
 } from "./commands.mjs";
+import { DecisionClient } from "./decision-client.mjs";
+import { isSensitiveAction, checkGuardrail, routeElementClick } from "./decision-fastpath.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.AGENTCHAT_PORT) || 9010;
@@ -26,10 +28,11 @@ const SESSION_IDLE_MS = 30 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 60 * 1000;
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const UPLOAD_ROOT = path.join(os.tmpdir(), "agentchat-uploads");
+const RECORDING_ROOT = path.join(os.tmpdir(), "agentbrowser-recordings");
 // How long the hub waits for the adapter's own status event before injecting one.
 const STATUS_INJECT_MS = 300;
 
-const PROVIDERS = ["anthropic", "openai"];
+const PROVIDERS = ["anthropic", "openai", "openrouter"];
 
 let config = { adapter: "claude-agent-sdk", model: "claude-opus-5" };
 try {
@@ -49,6 +52,7 @@ try {
 const KEY_SHAPES = [
   /sk-ant-[A-Za-z0-9_-]{10,}/g,
   /sk-proj-[A-Za-z0-9_-]{10,}/g,
+  /sk-or-v1-[A-Za-z0-9_-]{16,}/g,
   /sk-[A-Za-z0-9_-]{16,}/g,
   /\b(?:xai|gsk|ghp|github_pat)[-_][A-Za-z0-9_-]{16,}/g
 ];
@@ -164,6 +168,10 @@ function getApiKey(provider) {
     rememberSecret(value);
     return value;
   }
+  if (provider === "openrouter" && typeof process !== "undefined" && process.env && process.env.OPENROUTER_API_KEY) {
+    rememberSecret(process.env.OPENROUTER_API_KEY);
+    return process.env.OPENROUTER_API_KEY;
+  }
   return null;
 }
 
@@ -198,8 +206,10 @@ async function storeKey(provider, key) {
 
 let extensionSocket = null;
 
-// id -> { kind: "hub", resolve, reject, timer }
-//     | { kind: "harness", ws, timer }
+// routeId -> { kind: "hub", resolve, reject, timer, args }
+//          | { kind: "harness", ws, callerId, timer, args }
+// Keyed by an id the hub makes up: two harnesses may reuse the same id, and
+// neither may receive the other's result.
 const pending = new Map();
 
 // chatId -> { session, adapterName, model, lastUsed }
@@ -242,7 +252,7 @@ function failPendingExtensionCalls(errorMessage) {
     if (entry.kind === "hub") {
       entry.reject(new Error(errorMessage));
     } else {
-      safeSend(entry.ws, { type: "tool_result", id, ok: false, error: errorMessage });
+      safeSend(entry.ws, { type: "tool_result", id: entry.callerId, ok: false, error: errorMessage });
     }
   }
 }
@@ -250,7 +260,73 @@ function failPendingExtensionCalls(errorMessage) {
 // ---------------------------------------------------------------------------
 // Hub-originated tool calls (used by adapters via ctx.callBrowserTool)
 
-function callBrowserTool(tool, args = {}) {
+export const decisionClient = new DecisionClient({
+  getKey: (p) => getApiKey(p)
+});
+
+// The guardrail reads one action at a time, so it sees each step of a batch.
+function guardedActions(tool, args) {
+  const steps = tool === "batch" && Array.isArray(args.actions)
+    ? args.actions.map((a) => ({ tool: String((a && a.tool) || ""), args: (a && a.args) || {} }))
+    : [{ tool, args }];
+  return steps
+    .map((s) => (s.tool === "form_input" && s.args.text == null
+      ? { tool: s.tool, args: { ...s.args, text: String(s.args.value) } }
+      : s))
+    .filter((s) => isSensitiveAction(s.tool, s.args));
+}
+
+// Paths go to Chrome as they are, and it accepts missing files silently.
+function checkUploads(tool, args) {
+  const uploads = tool === "batch" && Array.isArray(args.actions)
+    ? args.actions.filter((a) => a && a.tool === "file_upload").map((a) => a.args || {})
+    : tool === "file_upload" ? [args] : [];
+  for (const { paths } of uploads) {
+    if (!Array.isArray(paths) || paths.length === 0) return "paths must be a list of absolute file paths";
+    for (const p of paths) {
+      if (typeof p !== "string" || !path.isAbsolute(p)) return `not an absolute path: ${p}`;
+      if (!statSync(p, { throwIfNoEntry: false })?.isFile()) return `no such file: ${p}`;
+    }
+  }
+  return null;
+}
+
+// Recordings are too big to hand to a model. Save them and return the path.
+function saveRecordings(result, args = {}) {
+  if (!result || typeof result !== "object") return result;
+  if (Array.isArray(result.results)) {
+    const steps = Array.isArray(args.actions) ? args.actions : [];
+    return {
+      ...result,
+      results: result.results.map((r, i) => ({ ...r, result: saveRecordings(r.result, steps[i]?.args) }))
+    };
+  }
+  if (typeof result.gifBase64 !== "string") return result;
+  mkdirSync(RECORDING_ROOT, { recursive: true });
+  const base = sanitizeName(args.filename || "recording").replace(/\.gif$/i, "");
+  const file = uniquePath(RECORDING_ROOT, `${base}.gif`);
+  writeFileSync(file, Buffer.from(result.gifBase64, "base64"));
+  return { path: file, frames: result.frames };
+}
+
+// clientName: the tab group label for tabs a side panel chat opens.
+async function callBrowserTool(tool, args = {}, clientName = "Chat") {
+  const badUpload = checkUploads(tool, args);
+  if (badUpload) throw new Error(badUpload);
+  // Pre-flight decision guardrail check for destructive/sensitive actions
+  for (const step of config.decisionGuardrail !== false ? guardedActions(tool, args) : []) {
+    try {
+      const guard = await checkGuardrail({ ...step, client: decisionClient });
+      if (guard && guard.allowed === false) {
+        log("guardrail blocked tool", tool, guard.reason);
+        throw new Error(guard.reason || "blocked by decision guardrail");
+      }
+    } catch (err) {
+      if (err.message && err.message.includes("Blocked by Guardrail")) throw err;
+      log("guardrail check fallback:", err.message);
+    }
+  }
+
   return new Promise((resolve, reject) => {
     if (!extensionAvailable()) {
       reject(new Error("no extension connected"));
@@ -261,9 +337,9 @@ function callBrowserTool(tool, args = {}) {
       pending.delete(id);
       reject(new Error("timeout"));
     }, TOOL_TIMEOUT_MS);
-    pending.set(id, { kind: "hub", resolve, reject, timer });
+    pending.set(id, { kind: "hub", resolve, reject, timer, args });
     log("tool_call", tool);
-    safeSend(extensionSocket, { type: "tool_call", id, tool, args });
+    safeSend(extensionSocket, { type: "tool_call", id, tool, args, client: { kind: "panel", name: clientName } });
   });
 }
 
@@ -654,7 +730,16 @@ async function buildCapabilities() {
   });
   // The command registry rides along so the panel's autocomplete can never
   // drift from what the hub actually implements (PROTOCOL v1.3 B).
-  return { type: "capabilities", adapters, commands: COMMANDS };
+  return {
+    type: "capabilities",
+    adapters,
+    commands: COMMANDS,
+    keys: {
+      anthropic: hasKey("anthropic"),
+      openai: hasKey("openai"),
+      openrouter: hasKey("openrouter")
+    }
+  };
 }
 
 async function sendCapabilities(ws) {
@@ -1105,8 +1190,34 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 // Message handling
 
+// MCP client names as they arrive -> what the tab group is called.
+const CLIENT_LABELS = {
+  "claude-code": "Claude Code",
+  "codex-mcp-client": "Codex",
+  "cursor-vscode": "Cursor",
+  "gemini-cli-mcp-client": "Gemini",
+  "mcp-proxy": "Agent"
+};
+
+function clientLabel(name) {
+  const raw = typeof name === "string" ? name.replace(/\s+/g, " ").trim().slice(0, 40) : "";
+  return CLIENT_LABELS[raw] || raw || "Agent";
+}
+
 function handleHello(ws, msg) {
   if (msg.role === "extension") {
+    // Only allow known AgentBrowser builds: the active agentbrowser extension.
+    const ALLOWED_EXTENSION_IDS = [
+      "ffjfgkojnoeokemcbajblammapfcomji",
+      "afmeifcnhpnppgmilcndogidadplkpmg",
+      // An unpacked extension's id comes from its folder, so other checkouts differ.
+      ...(process.env.AGENTCHAT_EXTENSION_IDS || "").split(",").map((s) => s.trim()).filter(Boolean),
+    ];
+    if (ws.origin && !ALLOWED_EXTENSION_IDS.some((id) => ws.origin.includes(id))) {
+      log("rejecting unauthorized/stale extension:", ws.origin);
+      ws.close();
+      return;
+    }
     if (extensionSocket && extensionSocket !== ws) {
       log("extension displaced by new connection");
       failPendingExtensionCalls("displaced");
@@ -1118,32 +1229,62 @@ function handleHello(ws, msg) {
     }
     extensionSocket = ws;
     ws.agentchatRole = "extension";
-    log("extension connected", msg.version ? "v" + msg.version : "");
+    log("extension connected", msg.version ? "v" + msg.version : "", "ua:", ws.userAgent, "origin:", ws.origin);
     // Load the keystore before the first capabilities message so keyConfigured
     // reflects the real store rather than the fallback read.
     loadKeystore().then(() => sendCapabilities(ws));
   } else if (msg.role === "harness") {
     ws.agentchatRole = "harness";
-    ws.agentchatName = typeof msg.name === "string" ? msg.name : "harness";
+    ws.agentchatName = clientLabel(msg.name);
+    // "panel": a CLI the hub itself started for a side panel chat.
+    ws.agentchatOrigin = msg.origin === "panel" ? "panel" : "external";
     log("harness connected:", ws.agentchatName);
   } else {
     log("hello with unknown role, ignoring:", msg.role);
   }
 }
 
-function handleHarnessToolCall(ws, msg) {
+async function handleHarnessToolCall(ws, msg) {
   const { id, tool } = msg;
+  const args = msg.args || {};
   log("tool_call", tool, "(harness: " + ws.agentchatName + ")");
   if (!extensionAvailable()) {
     safeSend(ws, { type: "tool_result", id, ok: false, error: "no extension connected" });
     return;
   }
+  const badUpload = checkUploads(tool, args);
+  if (badUpload) {
+    safeSend(ws, { type: "tool_result", id, ok: false, error: badUpload });
+    return;
+  }
+  for (const step of config.decisionGuardrail !== false ? guardedActions(tool, args) : []) {
+    try {
+      const guard = await checkGuardrail({ ...step, client: decisionClient });
+      if (guard && guard.allowed === false) {
+        log("guardrail blocked harness tool", tool, guard.reason);
+        safeSend(ws, { type: "tool_result", id, ok: false, error: guard.reason || "blocked by decision guardrail" });
+        return;
+      }
+    } catch (err) {
+      if (err.message && err.message.includes("Blocked by Guardrail")) {
+        safeSend(ws, { type: "tool_result", id, ok: false, error: err.message });
+        return;
+      }
+    }
+  }
+  const routeId = randomUUID();
   const timer = setTimeout(() => {
-    pending.delete(id);
+    pending.delete(routeId);
     safeSend(ws, { type: "tool_result", id, ok: false, error: "timeout" });
   }, TOOL_TIMEOUT_MS);
-  pending.set(id, { kind: "harness", ws, timer });
-  safeSend(extensionSocket, { type: "tool_call", id, tool, args: msg.args || {} });
+  pending.set(routeId, { kind: "harness", ws, callerId: id, timer, args });
+  safeSend(extensionSocket, {
+    type: "tool_call",
+    id: routeId,
+    tool,
+    args,
+    client: { kind: ws.agentchatOrigin, name: ws.agentchatName }
+  });
 }
 
 function handleToolResult(msg) {
@@ -1151,6 +1292,13 @@ function handleToolResult(msg) {
   if (!entry) return; // timed out or displaced
   pending.delete(msg.id);
   clearTimeout(entry.timer);
+  if (msg.ok) {
+    try {
+      msg.result = saveRecordings(msg.result, entry.args);
+    } catch (err) {
+      msg = { type: "tool_result", id: msg.id, ok: false, error: "could not save the recording: " + err.message };
+    }
+  }
   if (entry.kind === "hub") {
     if (msg.ok) {
       entry.resolve(msg.result || {});
@@ -1158,7 +1306,7 @@ function handleToolResult(msg) {
       entry.reject(new Error(msg.error || "tool call failed"));
     }
   } else {
-    safeSend(entry.ws, msg);
+    safeSend(entry.ws, { ...msg, id: entry.callerId });
   }
 }
 
@@ -1169,7 +1317,13 @@ function handleMessage(ws, msg) {
   }
 
   if (ws.agentchatRole === "harness") {
-    if (msg.type === "tool_call") handleHarnessToolCall(ws, msg);
+    if (msg.type === "tool_call") {
+      // One malformed call must not take the hub down for everyone else.
+      handleHarnessToolCall(ws, msg).catch((err) => {
+        log("tool_call failed:", err.message);
+        safeSend(ws, { type: "tool_result", id: msg.id, ok: false, error: err.message });
+      });
+    }
     return;
   }
 
@@ -1228,10 +1382,12 @@ wss.on("error", (err) => {
   log("server error:", err.message);
 });
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
   ws.agentchatRole = null;
   ws.agentchatName = null;
-  log("client connected, awaiting hello");
+  ws.userAgent = req?.headers?.["user-agent"] || "";
+  ws.origin = req?.headers?.["origin"] || "";
+  log("client connected, awaiting hello from", ws.userAgent.slice(0, 80));
 
   ws.on("message", (data) => {
     let msg;

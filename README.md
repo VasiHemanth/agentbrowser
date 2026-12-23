@@ -18,9 +18,9 @@ editors (Lexical, React composers) ignore them. Input dispatched via
 `chrome.debugger` is trusted: CDP clicks and `Input.insertText` land exactly
 like a human's, verified against the Threads composer on 2026-08-01. Because
 the extension attaches to your existing profile, there is no separate
-automation profile, no re-login, and no content scripts or host permissions
-at all. The manifest asks for `debugger, tabs, storage, offscreen, sidePanel`
-and nothing else.
+automation profile, no re-login, and no content scripts.
+The manifest asks for `debugger, tabs, tabGroups, storage, offscreen,
+sidePanel` and access to all sites.
 
 ## Architecture
 
@@ -112,7 +112,7 @@ Codex / OpenCode / other MCP client
 ```
 
 Use the Codex command in [Codex setup](#codex-setup) after the hub is running.
-For a safe first check, ask Codex to list open tabs or open a new tab; it should
+For a safe first check, ask Codex to open a new tab; it should
 not need the side-panel chat to control the browser.
 
 ## Picking a model
@@ -141,7 +141,7 @@ request to the provider you gave it for, never comes back to the panel (the
 panel only ever learns whether a key is set), and never appears in the hub's
 log, in a chat message, or in an error. Clearing the field deletes the key.
 
-API adapters get the same ten browser tools the CLI adapters get, so
+API adapters get the same browser tools the CLI adapters get, so
 "summarize this page" or "fill this form" works the same way. What they don't
 get is a CLI's file and shell tools, so attachments arrive as paths they can't
 open. Use a CLI adapter when a turn needs to read files off disk.
@@ -186,7 +186,7 @@ so: "fill it and submit".
 Selected per chat or via `server/config.json`:
 
 - `claude-agent-sdk`: runs `@anthropic-ai/claude-agent-sdk` inside the hub
-  process. The ten browser tools are exposed to the model as an in-process
+  process. The same browser tools are exposed to the model as an in-process
   MCP server; screenshots come back as images the model can see. One SDK
   session per chat, so context carries across turns.
 - `claude-cli`: spawns `claude -p` in stream-json mode with a generated MCP
@@ -240,7 +240,7 @@ adding it to its MCP config:
 }
 ```
 
-Start the hub, keep the extension loaded, and the harness gets the same ten
+Start the hub, keep the extension loaded, and the harness gets the same
 tools the built-in adapters use, with no adapter of its own. Cursor, Cline,
 Qwen CLI, Codex, Gemini CLI and Claude Code all take a config in this shape;
 only the file name differs (`config.toml` for Codex, `settings.json` for
@@ -256,7 +256,7 @@ codex mcp add agentbrowser -- node /absolute/path/to/agentbrowser/server/mcp-pro
 ```
 
 Restart Codex or open a new task so it loads the new MCP server. A safe first
-check is: “Use AgentBrowser to list my open tabs.” The ten browser tools are
+check is: “Use AgentBrowser to open example.com and read it.” The same browser tools are
 available to Codex only while the hub is reachable and the extension status
 dot is green.
 
@@ -290,24 +290,64 @@ client = MultiServerMCPClient({
 tools = await client.get_tools()
 ```
 
+## Staying out of your way
+
+Agents work in background tabs. Opening, clicking, typing and screenshots all
+happen without changing the tab you are looking at.
+
+- **Tab groups.** Each agent gets its own Chrome tab group, named after its MCP
+  client (`Codex`, `Claude Code`). Set `AGENTBROWSER_NAME` in the MCP server's
+  environment to choose the name.
+- **Your tabs are yours.** An external agent sees and controls only tabs in
+  AgentBrowser groups. To hand it one of yours, drag the tab into its group.
+  Agents can use each other's tabs, so a cleanup run can close what an earlier
+  one left open.
+- **Explicit targets.** External agents must pass a `tabId`. Side panel chats
+  still default to the tab in view, and can use any tab.
+- **Links that open a tab** from a hidden page join the agent's group, and you
+  are returned to your tab. Chrome may show the new tab for a moment first.
+  Pages that open a separate pop-up window can still take focus.
+- **The debugging bar** goes away about 30 seconds after an agent stops using a
+  tab (two minutes if it is reading console or network logs).
+- Tabs agents open are muted until you switch to them.
+
+Reloading the extension or restarting Chrome makes it forget its groups. Tabs
+left in them count as yours from then on.
+
 ## Browser tools
 
 | tool | args | result |
 |---|---|---|
 | `tabs_list` | `{}` | `{tabs:[{tabId,url,title,active}]}` |
-| `tab_new` | `{url?}` | `{tabId}` |
-| `tab_close` | `{tabId}` | `{closed:true}` |
-| `navigate` | `{url, tabId?}` | `{url, title}` after load (20s cap) |
-| `read_page` | `{tabId?, maxChars?}` | `{url, title, text}` (innerText, 60k char default cap) |
-| `screenshot` | `{tabId?}` | `{base64, mimeType:"image/png"}` |
-| `click` | `{x, y, tabId?}` | `{clicked:true}` |
-| `type_text` | `{text, tabId?}` | `{typed:<charcount>}` (inserts into the focused element) |
-| `press_key` | `{key, tabId?}` | `{pressed:key}` (e.g. "Enter", "Escape", "Meta+A") |
-| `eval_js` | `{expression, tabId?}` | `{value}` |
+| `tab_new` | `{url?}` | `{tabId}`, opened in the background |
+| `tab_close` | `{tabId}` | `{closed:true}`, or an error if it did not close |
+| `navigate` | `{url, tabId, force?}` | `{url, title}` after load (20s cap) |
+| `read_page` | `{tabId, maxChars?}` | `{url, title, text}` (innerText, 60k char default cap) |
+| `find` | `{query, tabId, maxElements?}` | `{elements:[{ref, role, text, ...}]}`, best match first |
+| `get_interactive_elements` | `{tabId, maxElements?}` | `{elements:[...]}`, up to 255 |
+| `screenshot` | `{tabId, region?, scale?}` | PNG image |
+| `click` | `{ref \| x,y, button?, clickCount?, tabId}` | `{clicked:true, x, y, dialog?}` |
+| `hover`, `drag` | `{ref \| x,y}`, `{from, to}` | |
+| `scroll` | `{direction?, pixels?, ref? \| x,y, tabId}` | `{scrolled, position, max}` |
+| `type_text` | `{text, ref?, tabId}` | `{typed, into}`; fails if nothing is focused |
+| `press_key` | `{key, tabId}` | `{pressed:key}` (e.g. "Enter", "Escape", "Meta+A") |
+| `form_input` | `{ref, value, tabId}` | `{value}` |
+| `file_upload` | `{ref, paths, tabId}` | `{uploaded}` |
+| `handle_dialog` | `{accept, promptText?, tabId}` | `{handled, type, message}` |
+| `eval_js` | `{expression, tabId}` | `{value}` |
+| `console_messages` | `{pattern?, onlyErrors?, limit?, clear?, tabId}` | `{total, messages}` |
+| `network_requests` | `{urlPattern?, limit?, clear?, tabId}` | `{total, requests}`, from the first call on |
+| `gif_record` | `{action:"start"\|"stop", filename?, tabId}` | `{path, frames}` on stop |
+| `wait` | `{seconds}` | up to 10 |
+| `batch` | `{actions:[{tool,args}], tabId?}` | `{completed, results, notRun}` |
 
-`tabId` omitted means the active tab. The service worker attaches the
-debugger on demand, serializes commands per tab, and re-attaches if Chrome
-detaches it.
+Prefer a `ref` over coordinates: a ref click scrolls the element into view and
+fails if it is covered, disabled or gone. Refs stop working after a navigation.
+
+The service worker runs one whole tool at a time per tab, so two agents cannot
+mix their input. `batch` with a `tabId` holds the tab for all its steps.
+Different tabs run in parallel. Elements inside iframes are not listed; use a
+screenshot and coordinates for those.
 
 ## Tests
 
@@ -315,6 +355,7 @@ detaches it.
 cd server
 npm test           # pricing, API adapters, protocol v1.3
 npm run test:e2e   # end-to-end against a real hub over a real WebSocket
+npm run test:browser   # real Chromium; set AGENTBROWSER_CHROME to its binary
 npm run smoke      # hub routing round trip; needs `npm start` in another shell
 
 cd ../extension
@@ -331,6 +372,10 @@ hub at `server/stub-adapter.mjs` via `AGENTCHAT_ADAPTER_MODULE`.
   the other client detaches. Use different tabs or close DevTools.
 - Chrome shows an "is being debugged" infobar while the debugger is attached.
   Dismissing it detaches the debugger; the next tool call re-attaches.
+- The hub only accepts extension ids it knows, and an unpacked extension's id
+  depends on its folder. For another checkout, copy the id from
+  `chrome://extensions` into `AGENTCHAT_EXTENSION_IDS` (comma separated) and
+  restart the hub.
 - The hub accepts one extension connection. Loading the extension in a second
   Chrome profile or window displaces the first: the old socket is closed and
   its in-flight tool calls fail with "displaced".

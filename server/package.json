@@ -15,8 +15,9 @@
   },
   "scripts": {
     "start": "node hub.mjs",
-    "test": "node --test pricing.test.mjs api-adapters.test.mjs protocol-v13.test.mjs",
+    "test": "node --test pricing.test.mjs api-adapters.test.mjs protocol-v13.test.mjs decision-client.test.mjs decision-fastpath.test.mjs",
     "test:e2e": "node --test hub-e2e.test.mjs",
+    "test:browser": "node --test browser-e2e.test.mjs",
     "smoke": "node smoke.mjs"
   },
   "dependencies": {

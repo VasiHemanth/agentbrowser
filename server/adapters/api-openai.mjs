@@ -18,7 +18,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { TOOLS } from '../tools.mjs';
+import { TOOLS, splitImages } from '../tools.mjs';
 import { getKey } from './keystore.mjs';
 // Shared with the Anthropic adapter rather than duplicated: the operator
 // prompt and SSE parser as before, plus the D1 concurrency limiter and the
@@ -307,17 +307,17 @@ export function createOpenAiApiSession(ctx = {}) {
     const args = safeJson(call.args);
     try {
       const result = await ctx.callBrowserTool(call.name, args);
-      if (call.name === 'screenshot' && result && result.base64) {
-        const mime = result.mimeType || 'image/png';
+      const { value, images } = splitImages(call.name, result);
+      if (images.length) {
         return {
           ok: true,
           summary: '[image]',
-          content: JSON.stringify({ captured: true, mimeType: mime }),
+          content: JSON.stringify(value === undefined ? { captured: true, mimeType: images[0].mimeType } : value),
           followUp: {
             role: 'user',
             content: [
               { type: 'text', text: 'Screenshot of the requested tab:' },
-              { type: 'image_url', image_url: { url: `data:${mime};base64,${result.base64}` } }
+              ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mimeType};base64,${i.base64}` } }))
             ]
           }
         };

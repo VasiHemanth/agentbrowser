@@ -14,7 +14,7 @@
 // The message array lives on the session, so consecutive send() calls on the
 // same chatId continue one conversation.
 
-import { TOOLS } from '../tools.mjs';
+import { TOOLS, splitImages } from '../tools.mjs';
 import { getKey } from './keystore.mjs';
 
 const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -38,9 +38,9 @@ export const SCREENSHOT_PLACEHOLDER = '[screenshot from an earlier step, omitted
 // copy that can drift.
 export const SYSTEM_PROMPT = [
   "You are a browser operator. You control the user's real, logged-in browser",
-  'through trusted CDP input using the browser tools (tabs_list, tab_new,',
-  'tab_close, navigate, read_page, screenshot, click, type_text, press_key,',
-  'eval_js). Read the page (read_page or screenshot) before acting on it.',
+  'through trusted CDP input using the browser tools. Tabs you open stay in the',
+  'background, so the user keeps their view. Read the page (read_page, find or',
+  'screenshot) before acting on it, and prefer element refs over coordinates.',
   'A message may start with a <context> block listing the current tab, tabs the',
   'user tagged, and files saved on this machine. When the user says "this page",',
   '"this tab" or names a tagged tab, pass that tabId to read_page, screenshot',
@@ -409,19 +409,14 @@ export function createAnthropicApiSession(ctx = {}) {
   async function runTool(block) {
     try {
       const result = await ctx.callBrowserTool(block.name, block.input || {});
-      if (block.name === 'screenshot' && result && result.base64) {
-        return {
-          ok: true,
-          summary: '[image]',
-          content: [{
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: result.mimeType || 'image/png',
-              data: result.base64
-            }
-          }]
-        };
+      const { value, images } = splitImages(block.name, result);
+      if (images.length) {
+        const content = images.map((i) => ({
+          type: 'image',
+          source: { type: 'base64', media_type: i.mimeType, data: i.base64 }
+        }));
+        if (value !== undefined) content.unshift({ type: 'text', text: JSON.stringify(value) });
+        return { ok: true, summary: '[image]', content };
       }
       return { ok: true, summary: summarize(result), content: JSON.stringify(result ?? null) };
     } catch (err) {

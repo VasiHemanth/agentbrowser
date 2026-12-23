@@ -86,6 +86,19 @@
       </div>
     </div>
 
+    <div class="set-group">
+      <div class="set-head">
+        <label class="set-label" for="key-openrouter">OpenRouter API key (Decision Layer)</label>
+        <span id="key-openrouter-state" class="set-state">not set</span>
+      </div>
+      <input id="key-openrouter" class="set-input" type="password" autocomplete="off" spellcheck="false"
+             placeholder="sk-or-v1-…" aria-label="OpenRouter API key">
+      <div class="set-row">
+        <button id="key-openrouter-save" type="button" aria-label="Save the OpenRouter API key">Save</button>
+        <button id="key-openrouter-clear" type="button" aria-label="Clear the stored OpenRouter API key">Clear</button>
+      </div>
+    </div>
+
     <p class="set-note">Keys are stored locally on this machine only, by the hub, in a file only your
       user account can read. The panel never receives a saved key back; it is only told whether one is
       configured.</p>

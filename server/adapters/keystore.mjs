@@ -14,8 +14,9 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { loadEnv } from '../decision-client.mjs';
 
-export const PROVIDERS = ['anthropic', 'openai'];
+export const PROVIDERS = ['anthropic', 'openai', 'openrouter'];
 
 const DIR = path.join(os.homedir(), '.agentchat');
 const FILE = path.join(DIR, 'keys.json');
@@ -94,8 +95,13 @@ function writeStore(store) {
 // Returns the stored key string, or null.
 export function getKey(provider) {
   if (!isProvider(provider)) return null;
+  loadEnv();
   const store = readStore();
-  return store[provider] || null;
+  if (store[provider]) return store[provider];
+  if (provider === 'openrouter' && typeof process !== 'undefined' && process.env && process.env.OPENROUTER_API_KEY) {
+    return process.env.OPENROUTER_API_KEY;
+  }
+  return null;
 }
 
 // setKey(provider, key) stores it; setKey(provider, null) clears it.
@@ -120,11 +126,13 @@ export function hasKey(provider) {
   return getKey(provider) !== null;
 }
 
-// {anthropic:<bool>, openai:<bool>} — safe to send to a client.
+// {anthropic:<bool>, openai:<bool>, openrouter:<bool>} — safe to send to a client.
 export function keyStatus() {
   const store = readStore();
   const out = {};
-  for (const provider of PROVIDERS) out[provider] = Boolean(store[provider]);
+  for (const provider of PROVIDERS) {
+    out[provider] = Boolean(store[provider] || (provider === 'openrouter' && typeof process !== 'undefined' && process.env && process.env.OPENROUTER_API_KEY));
+  }
   return out;
 }
 

@@ -1,5 +1,12 @@
 # Spec: visible browser workflows and safe concurrent harnesses
 
+## Status
+
+Built: phase 3 (safe multi-harness control) and tab groups from phase 4,
+grouped automatically by client name. Agents may use any tab in an AgentBrowser
+group, not only their own. There are no `workflow_begin`/`workflow_end` tools.
+Not built: phases 1 and 2 (composer and run timelines).
+
 ## Objective
 
 Make AgentBrowser feel like the browser-control workspace, not a separate chat

@@ -7,16 +7,16 @@
 
 import { query, tool, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { TOOL_NAMES } from '../tools.mjs';
+import { TOOLS, TOOL_NAMES, splitImages } from '../tools.mjs';
 
 const MCP_SERVER_NAME = 'browser';
 const TOOL_PREFIX = `mcp__${MCP_SERVER_NAME}__`;
 
 const SYSTEM_PROMPT = [
   "You are a browser operator. You control the user's real, logged-in browser",
-  'through trusted CDP input using the browser tools (tabs_list, tab_new,',
-  'tab_close, navigate, read_page, screenshot, click, type_text, press_key,',
-  'eval_js). Read the page (read_page or screenshot) before acting on it.',
+  'through trusted CDP input using the browser tools. Tabs you open stay in the',
+  'background, so the user keeps their view. Read the page (read_page, find or',
+  'screenshot) before acting on it, and prefer element refs over coordinates.',
   'A message may start with a <context> block listing the current tab, tabs the',
   'user tagged, and files saved on this machine. When the user says "this page",',
   '"this tab" or names a tagged tab, pass that tabId to read_page, screenshot',
@@ -32,10 +32,25 @@ const SYSTEM_PROMPT = [
   'submission in this chat. Filling a form is not permission to submit it.'
 ].join(' ');
 
-const tabIdSchema = z.number().optional().describe('Target tab id; omit for the active tab');
+// The shapes tools.mjs uses, as zod. One table drives every adapter.
+export function toZod(schema) {
+  let type;
+  if (Array.isArray(schema.type)) type = z.union(schema.type.map((t) => toZod({ type: t })));
+  else if (schema.enum) type = z.enum(schema.enum);
+  else if (schema.type === 'array') type = z.array(toZod(schema.items || {}));
+  else if (schema.type === 'object') {
+    type = schema.properties ? z.object(toZodShape(schema)) : z.record(z.any());
+  } else if (schema.type === 'number') type = z.number();
+  else if (schema.type === 'boolean') type = z.boolean();
+  else if (schema.type === 'string') type = z.string();
+  else type = z.any();
+  return schema.description ? type.describe(schema.description) : type;
+}
 
-function textResult(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value) }] };
+function toZodShape(schema) {
+  const required = new Set(schema.required || []);
+  return Object.fromEntries(Object.entries(schema.properties).map(([key, value]) =>
+    [key, required.has(key) ? toZod(value) : toZod(value).optional()]));
 }
 
 function errorResult(err) {
@@ -44,58 +59,17 @@ function errorResult(err) {
 }
 
 function buildMcpServer(ctx) {
-  const call = (name) => async (args) => {
-    try {
-      return textResult(await ctx.callBrowserTool(name, args));
-    } catch (err) {
-      return errorResult(err);
-    }
-  };
-
-  const tools = [
-    tool('tabs_list', 'List open browser tabs. Returns {tabs:[{tabId,url,title,active}]}.',
-      {}, call('tabs_list')),
-    tool('tab_new', 'Open a new browser tab, optionally at a URL. Returns {tabId}.',
-      { url: z.string().optional().describe('URL to open in the new tab') },
-      call('tab_new')),
-    tool('tab_close', 'Close a tab by id. Returns {closed:true}.',
-      { tabId: z.number().describe('Id of the tab to close') },
-      call('tab_close')),
-    tool('navigate', 'Navigate a tab to a URL and wait for the load event (20s cap). Returns {url, title}.',
-      { url: z.string().describe('URL to navigate to'), tabId: tabIdSchema },
-      call('navigate')),
-    tool('read_page', 'Read the visible text of a page (document.body.innerText, default cap 60000 chars). Returns {url, title, text}.',
-      { tabId: tabIdSchema, maxChars: z.number().optional().describe('Maximum characters of text to return (default 60000)') },
-      call('read_page')),
-    tool('screenshot', 'Capture a screenshot of a tab as an image.',
-      { tabId: tabIdSchema },
-      async (args) => {
-        try {
-          const result = await ctx.callBrowserTool('screenshot', args);
-          return {
-            content: [{
-              type: 'image',
-              data: result.base64,
-              mimeType: result.mimeType || 'image/png'
-            }]
-          };
-        } catch (err) {
-          return errorResult(err);
-        }
-      }),
-    tool('click', 'Click at viewport coordinates using trusted CDP input (left button, single click). Returns {clicked:true}.',
-      { x: z.number().describe('Viewport x coordinate'), y: z.number().describe('Viewport y coordinate'), tabId: tabIdSchema },
-      call('click')),
-    tool('type_text', 'Type text into the focused element via CDP Input.insertText (trusted input, works in rich editors). Returns {typed:<charcount>}.',
-      { text: z.string().describe('Text to insert at the caret'), tabId: tabIdSchema },
-      call('type_text')),
-    tool('press_key', 'Press a key or modifier combo, e.g. "Enter", "Tab", "Escape", "Backspace", "ArrowDown", "Meta+A", "Meta+C", "Meta+V". Returns {pressed:key}.',
-      { key: z.string().describe('Key name, optionally with modifiers joined by +'), tabId: tabIdSchema },
-      call('press_key')),
-    tool('eval_js', 'Evaluate a JavaScript expression in the page (Runtime.evaluate, returnByValue, awaits promises). Returns {value}.',
-      { expression: z.string().describe('JavaScript expression to evaluate'), tabId: tabIdSchema },
-      call('eval_js'))
-  ];
+  const tools = TOOLS.map(({ name, description, args: schema }) =>
+    tool(name, description, toZodShape(schema), async (args) => {
+      try {
+        const { value, images } = splitImages(name, await ctx.callBrowserTool(name, args));
+        const content = images.map((i) => ({ type: 'image', data: i.base64, mimeType: i.mimeType }));
+        if (value !== undefined) content.unshift({ type: 'text', text: JSON.stringify(value) });
+        return { content };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }));
 
   return createSdkMcpServer({ name: MCP_SERVER_NAME, version: '1.0.0', tools });
 }
